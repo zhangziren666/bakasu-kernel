@@ -56,7 +56,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev zip unzip python3 cpio rsync patch
+            bc bison flex libssl-dev libelf-dev zip unzip python3 cpio rsync patch \
+            cmake zlib1g-dev xz-utils
 
       - name: Cache toolchains
         id: tc-cache
@@ -562,6 +563,66 @@ jobs:
           grep -E '^(-- .*(version|Manager|KERNEL_|KPM|using|SUSFS_VERSION))|KernelSU/compat|drivers/kernelsu' /tmp/build.log | head -n 60 || true
           echo "--- 关键符号确认 ---"
           grep -E 'susfs_set_sus_path_uid_filter|susfs_add_sus_type|ksu_handle_execveat|ksu_handle_sys_read' "$OUT/System.map" | head -n 20 || true
+
+      # ------------------------------------------------------------------
+      # KPM 依赖 KernelPatch（SukiSU 定制 fork）：
+      #   Nova 的 KPM 只是把请求转发到 __arm64_sys_truncate 上的超调用，
+      #   必须由 KernelPatch 的 kpimg 接管启动并安装该超调用。
+      #   这里构建 kpimg/kptools，把 kpimg 静态注入未压缩 Image，再重新 gzip。
+      # ------------------------------------------------------------------
+      - name: Build KernelPatch (kpimg + kptools)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          rm -rf kp
+          git clone --depth=1 https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git kp
+          echo "--- ARM GNU toolchain 12.2 (aarch64-none-elf) ---"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/armgnu.tar.xz" \
+            https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+          mkdir -p "$RUNNER_TEMP/armgnu"
+          tar -xJf "$RUNNER_TEMP/armgnu.tar.xz" -C "$RUNNER_TEMP/armgnu" --strip-components=1
+          export TARGET_COMPILE="$RUNNER_TEMP/armgnu/bin/aarch64-none-elf-"
+          "${TARGET_COMPILE}gcc" --version | head -n 1
+          echo "--- build kpimg ---"
+          ( cd kp/kernel && make -j"$(nproc)" )
+          test -f kp/kernel/kpimg || { echo "::error::kpimg 构建失败"; exit 1; }
+          ls -l kp/kernel/kpimg
+          echo "--- build kptools ---"
+          ( cd kp/tools && mkdir -p build && cd build && cmake .. >/dev/null && make -j"$(nproc)" )
+          test -x kp/tools/build/kptools || { echo "::error::kptools 构建失败"; exit 1; }
+          kp/tools/build/kptools -v
+
+      - name: Inject KernelPatch into Image (enable KPM)
+        run: |
+          set -e
+          KP="$GITHUB_WORKSPACE/kp"
+          IMG="$OUT/arch/arm64/boot/Image"
+          test -f "$IMG" || { echo "::error::缺少未压缩 Image（KernelPatch 需要 Image 而非 Image.gz）"; exit 1; }
+          echo "--- kallsyms 抽样（验证 4.19 镜像可被 kptools 解析）---"
+          "$KP/tools/build/kptools" -d -i "$IMG" | head -n 8 || true
+          "$KP/tools/build/kptools" -d -i "$IMG" | grep -E -w 'kallsyms_lookup_name|__arm64_sys_truncate|sys_call_table' | head -n 10 || true
+          echo "--- 注入 kpimg ---"
+          "$KP/tools/build/kptools" -p -i "$IMG" -k "$KP/kernel/kpimg" -o "$OUT/arch/arm64/boot/Image.kp"
+          test -f "$OUT/arch/arm64/boot/Image.kp" || { echo "::error::kpimg 注入失败"; exit 1; }
+          echo "--- patch 信息 ---"
+          "$KP/tools/build/kptools" -l -i "$OUT/arch/arm64/boot/Image.kp" || true
+          python3 - <<'PY'
+          import os
+          out = os.environ.get('OUT', 'out')
+          a = os.path.getsize(f'{out}/arch/arm64/boot/Image')
+          b = os.path.getsize(f'{out}/arch/arm64/boot/Image.kp')
+          print(f'Image {a} -> patched {b} (delta {b - a})')
+          assert b > a, 'patched image 未变大，注入可能失败'
+          data = open(f'{out}/arch/arm64/boot/Image.kp', 'rb').read()
+          magic = (0x53554b504d000002).to_bytes(8, 'little')
+          print('SukiSU KPM magic occurrences:', data.count(magic))
+          assert data.count(magic) >= 1, '未在镜像中找到 SukiSU KPM 超调用魔术'
+          PY
+          echo "--- 重新生成 Image.gz ---"
+          gzip -n -9 -c "$OUT/arch/arm64/boot/Image.kp" > "$OUT/arch/arm64/boot/Image.gz"
+          ls -l "$OUT/arch/arm64/boot/Image.gz"
+          echo "--- vermagic 复核 ---"
+          strings "$OUT/vmlinux" | grep -m1 '^4\.19\.152-perf+' || true
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
