@@ -614,9 +614,10 @@ jobs:
           print(f'Image {a} -> patched {b} (delta {b - a})')
           assert b > a, 'patched image 未变大，注入可能失败'
           data = open(f'{out}/arch/arm64/boot/Image.kp', 'rb').read()
-          magic = (0x53554b504d000002).to_bytes(8, 'little')
-          print('SukiSU KPM magic occurrences:', data.count(magic))
-          assert data.count(magic) >= 1, '未在镜像中找到 SukiSU KPM 超调用魔术'
+          kp = open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'kp/kernel/kpimg'), 'rb').read()
+          pos = data.find(kp[:64])
+          print(f'kpimg embedded at 0x{pos:x}, size {len(kp)}')
+          assert pos != -1, 'patched image 中找不到 kpimg'
           PY
           echo "--- 重新生成 Image.gz ---"
           gzip -n -9 -c "$OUT/arch/arm64/boot/Image.kp" > "$OUT/arch/arm64/boot/Image.gz"
