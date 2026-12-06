@@ -498,11 +498,21 @@ jobs:
 
             # 仅减少编译时间/体积，不影响结构体布局与符号 CRC
             # CONFIG_DEBUG_INFO is not set
+
+            # ==================================================================
+            # 性能（纯增量项）：只「新增」算法/实现，不改任何已有 struct 布局，
+            # 因此不会改变已导出符号的 __kcrctab，vendor 模块（wlan.ko 等）不受影响。
+            # 需要调度器/热控级别的调参一律放到运行时（KSU 模块 module/）做。
+            # ==================================================================
+            CONFIG_TCP_CONG_ADVANCED=y
+            CONFIG_TCP_CONG_BBR=y
+            CONFIG_NET_SCH_FQ=y
+            CONFIG_NET_SCH_FQ_CODEL=y
         run: |
           set -e
           printf '\n%s\n' "$FRAGMENT" >> "$OUT/.config"
           echo "--- appended tail ---"
-          tail -n 34 "$OUT/.config"
+          tail -n 50 "$OUT/.config"
 
       - name: Configure kernel
         run: |
@@ -537,6 +547,10 @@ jobs:
           grep -q '^CONFIG_ICNSS=y'            "$OUT/.config" || { echo "::error::CONFIG_ICNSS 被改动，vendor wlan.ko 无法加载"; exit 1; }
           grep -q '^CONFIG_CNSS_GENL=y'        "$OUT/.config" || { echo "::error::CONFIG_CNSS_GENL 被改动"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y'      "$OUT/.config" || { echo "::error::CONFIG_MODVERSIONS 被改动，vermagic 会与 vendor 模块不匹配"; exit 1; }
+          # 性能增量项必须生效（BBR 需要 TCP_CONG_ADVANCED 打开高级拥塞控制菜单才可选）
+          grep -q '^CONFIG_TCP_CONG_ADVANCED=y' "$OUT/.config" || { echo "::error::CONFIG_TCP_CONG_ADVANCED 未生效"; exit 1; }
+          grep -q '^CONFIG_TCP_CONG_BBR=y'      "$OUT/.config" || { echo "::error::CONFIG_TCP_CONG_BBR 未生效"; exit 1; }
+          grep -q '^CONFIG_NET_SCH_FQ=y'        "$OUT/.config" || { echo "::error::CONFIG_NET_SCH_FQ 未生效"; exit 1; }
 
       - name: Build Image.gz
         run: |
@@ -625,6 +639,25 @@ jobs:
           echo "--- vermagic 复核 ---"
           strings "$OUT/vmlinux" | grep -m1 '^4\.19\.152-perf+' || true
 
+      - name: Package KSU performance/animation module
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          test -f module/module.prop || { echo "::error::缺少 module/module.prop"; exit 1; }
+          for f in post-fs-data.sh service.sh common.sh customize.sh; do
+            test -f "module/$f" || { echo "::error::缺少 module/$f"; exit 1; }
+            # Android 的 sh 不接受 CRLF，硬性校验（Windows 上编辑过很容易带进来）
+            if grep -q $'\r' "module/$f"; then
+              echo "::error::module/$f 含 CRLF 行尾，模块脚本会执行失败"
+              exit 1
+            fi
+          done
+          mkdir -p dist
+          rm -f dist/oplus_turbo_perf.zip
+          # KSU/Magisk 要求 module.prop 位于 zip 根目录
+          ( cd module && zip -r -9 "$GITHUB_WORKSPACE/dist/oplus_turbo_perf.zip" . -x '.*' )
+          unzip -l dist/oplus_turbo_perf.zip
+
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -635,4 +668,5 @@ jobs:
             out/System.map
             out/.config
             out/config_diff.txt
+            dist/oplus_turbo_perf.zip
           if-no-files-found: error

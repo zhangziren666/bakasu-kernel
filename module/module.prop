@@ -1,0 +1,6 @@
+id=oplus_turbo_perf
+name=极致性能与动画调校 (Bengal/sm4250)
+version=v1.0
+versionCode=1
+author=bakasu
+description=CPU/GPU/I/O/内存/网络 全面性能优先 + 动画 0.5x + 关闭窗口模糊。卸载模块并重启即可完全回滚。
